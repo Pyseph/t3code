@@ -259,6 +259,46 @@ function accountKeyResolver(reports: Iterable<AccountReport>) {
   };
 }
 
+// A pooled Codex connection can report the serving login's limits under the local
+// login. Only override it when its weekly clock identifies a different hub account.
+function accountUsage(
+  provider: ServerProvider,
+  limits: ServerProviderUsageLimits,
+  sources: UsageLimitSourceSnapshots,
+  resolveKey: ReturnType<typeof accountKeyResolver>,
+): ServerProviderUsageLimits {
+  if (provider.driver !== "codex" || limits.unavailable) return limits;
+  const key = resolveKey(nativeReport(provider));
+  if (!key) return limits;
+  const weeklyReset = (reading: ServerProviderUsageLimits) => {
+    const weekly = reading.windows.find((window) => window.kind === "weekly");
+    return weekly && !reading.unavailable ? resetMillis(weekly) : null;
+  };
+  const reset = weeklyReset(limits);
+  if (reset === null) return limits;
+  // The provider rounds reset timestamps independently on the two transports.
+  const matches = (time: number) => Math.abs(time - reset) <= 1000;
+  let verified: ServerProviderUsageLimits | undefined;
+  for (const source of sources) {
+    const own = source.accounts.find((account) => resolveKey(account) === key)?.usageLimits;
+    if (!own || (verified && Date.parse(verified.checkedAt) >= Date.parse(own.checkedAt))) continue;
+    const ownReset = weeklyReset(own);
+    if (ownReset === null || matches(ownReset) || ownReset <= Date.parse(limits.checkedAt))
+      continue;
+    if (
+      source.accounts.some((account) => {
+        if (account.driver !== "codex" || resolveKey(account) === key) return false;
+        const other = weeklyReset(account.usageLimits);
+        return other !== null && matches(other);
+      })
+    )
+      verified = own;
+  }
+  return verified
+    ? { ...limits, checkedAt: verified.checkedAt, windows: verified.windows }
+    : limits;
+}
+
 const hubAccountName = (account: { readonly id: string }) => account.id.replace(/\.json$/i, "");
 
 function limitAccountKeyResolver(presentations: LimitPresentations) {
@@ -408,7 +448,12 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         environments: [{ environmentId, label }],
         sourceLabel: null,
         redeem: { environmentId, input: { instanceId: provider.instanceId } },
-        limits: provider.usageLimits,
+        limits: accountUsage(
+          provider,
+          provider.usageLimits,
+          presentation.serverConfig?.usageLimitSources ?? [],
+          resolveKey,
+        ),
       });
     }
   }
@@ -985,7 +1030,10 @@ export function collectProviderUsageLimits(
     if (!drivers.has(provider.driver) || !provider.usageLimits) continue;
     const accountKey = resolveKey(nativeReport(provider));
     if (routedKeys && (accountKey === null || !routedKeys.has(accountKey))) continue;
-    const snapshot = { provider, limits: provider.usageLimits };
+    const snapshot = {
+      provider,
+      limits: accountUsage(provider, provider.usageLimits, shownHubs, resolveKey),
+    };
     const key = accountKey ?? `instance:${provider.instanceId}`;
     const previous = nativeByAccount.get(key);
     const previousUsable = previous ? limitsNotice(previous.usage.limits) === null : false;

@@ -239,6 +239,51 @@ describe("pools", () => {
   };
   const laptop = { entry: { target: { label: "Laptop" } } };
 
+  it("keeps Codex accounts separate when a later live update carries another login's weekly reset", () => {
+    const driver = ProviderDriverKind.make("codex");
+    const accounts = ["first", "second"].map((id, index) => ({
+      id,
+      driver,
+      email: id + "@example.com",
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            ...weekly,
+            usedPercent: index === 0 ? 0 : 88,
+            resetsAt: index === 0 ? weekly.resetsAt : "2026-09-06T12:18:00.000Z",
+          },
+        ],
+      },
+    }));
+    const sources = [{ ...source, accounts }];
+    const read = (resetsAt: string) => {
+      const native = provider({
+        auth: { status: "authenticated", email: accounts[0]!.email },
+        usageLimits: {
+          checkedAt: "2026-09-03T11:00:05.000Z",
+          windows: [{ ...weekly, usedPercent: 88, resetsAt }],
+        },
+      });
+      const serverConfig = { providers: [native], usageLimitSources: sources };
+      const rows = collectLimitAccounts(
+        new Map([[EnvironmentId.make("env"), { ...laptop, serverConfig }]]),
+      );
+      const report = collectProviderUsageLimits(native.instanceId, [native], sources, now);
+      return [rows, report!.accounts].map((entries) =>
+        entries.map((entry) => entry.limits.windows[0]?.usedPercent),
+      );
+    };
+    expect(read("2026-09-06T12:18:01.000Z")).toEqual([
+      [0, 88],
+      [0, 88],
+    ]);
+    expect(read(weekly.resetsAt)).toEqual([
+      [88, 88],
+      [88, 88],
+    ]);
+  });
+
   it("merges one account reported natively on two environments and by a hub into one entry", () => {
     const native = provider({
       driver: claude,
